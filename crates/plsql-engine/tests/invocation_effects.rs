@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use plsql_engine::{
     AnalysisRequest, AnalysisRun, InvocationArgType, InvocationClosureV1, InvocationShapeV1,
-    OperatorStatementClass, RoutineEffect, RoutineEffectsV1, analyze_project,
+    OperatorStatementClass, RoutineEffect, RoutineEffectsV1, SqlColumnEvidence, analyze_project,
 };
 
 fn analyze(source: &str) -> AnalysisRun {
@@ -13,6 +13,10 @@ fn analyze(source: &str) -> AnalysisRun {
 }
 
 fn analyze_files(files: &[(&str, &str)]) -> AnalysisRun {
+    analyze_with_columns(files, SqlColumnEvidence::default())
+}
+
+fn analyze_with_columns(files: &[(&str, &str)], sql_columns: SqlColumnEvidence) -> AnalysisRun {
     let root = std::env::temp_dir().join(format!(
         "plsql-effects-{}-{}",
         std::process::id(),
@@ -27,9 +31,31 @@ fn analyze_files(files: &[(&str, &str)]) -> AnalysisRun {
     }
     analyze_project(AnalysisRequest {
         project_root: root,
+        sql_columns,
         ..AnalysisRequest::default()
     })
     .unwrap()
+}
+
+fn app_columns(tables: &[(&str, &[&str])]) -> SqlColumnEvidence {
+    SqlColumnEvidence {
+        default_owner: Some("APP".into()),
+        relations: std::collections::BTreeMap::from([(
+            "APP".into(),
+            tables
+                .iter()
+                .map(|(table, columns)| {
+                    (
+                        (*table).into(),
+                        plsql_engine::SqlRelationColumns {
+                            visible: columns.iter().map(|name| (*name).into()).collect(),
+                            invisible: BTreeSet::new(),
+                        },
+                    )
+                })
+                .collect(),
+        )]),
+    }
 }
 
 fn closure(run: &AnalysisRun, id: &str, positional_count: usize) -> InvocationClosureV1 {
@@ -42,8 +68,12 @@ fn closure(run: &AnalysisRun, id: &str, positional_count: usize) -> InvocationCl
 
 #[test]
 fn output_static_cursor_select_keeps_reads_locks_and_callbacks() {
-    let run = analyze(
-        "CREATE FUNCTION APP.FX RETURN SYS_REFCURSOR IS C SYS_REFCURSOR; BEGIN OPEN C FOR SELECT ID FROM APP.T; RETURN C; END; /",
+    let run = analyze_with_columns(
+        &[(
+            "fixture.sql",
+            "CREATE FUNCTION APP.FX RETURN SYS_REFCURSOR IS C SYS_REFCURSOR; BEGIN OPEN C FOR SELECT ID FROM APP.T; RETURN C; END; /",
+        )],
+        app_columns(&[("T", &["ID"])]),
     );
     assert_case(
         "static_cursor",
@@ -546,6 +576,7 @@ fn sql_dual_only_and_sourceless_bare_values_need_bindings() {
 fn sql_aliases_sources_dual_columns_and_local_values_stay_usable() {
     for statement in [
         "SELECT DUMMY INTO V FROM DUAL;",
+        "SELECT DUMMY INTO V FROM SYS.DUAL;",
         "SELECT D.DUMMY INTO V FROM SYS.DUAL D;",
         "SELECT P INTO V FROM DUAL;",
         "SELECT P INTO V;",
@@ -564,12 +595,123 @@ fn sql_aliases_sources_dual_columns_and_local_values_stay_usable() {
         "DELETE FROM APP.T T WHERE T.ID = P;",
         "MERGE INTO APP.T T USING APP.U U ON (T.ID = U.ID) WHEN MATCHED THEN UPDATE SET T.ID = U.ID;",
     ] {
-        let run = analyze(&format!(
+        let source = format!(
             "CREATE PROCEDURE APP.FX(P NUMBER) IS V VARCHAR2(100); C SYS_REFCURSOR; BEGIN {statement} END; /"
-        ));
+        );
+        let run = analyze_with_columns(
+            &[("fixture.sql", &source)],
+            app_columns(&[("DUAL", &["DUMMY"]), ("T", &["ID", "F"])]),
+        );
         let actual = closure(&run, "APP.FX", 1);
         assert!(actual.clean, "{statement}: {actual:?}");
         assert!(!actual.effects.effects.contains(&RoutineEffect::Unknown));
+    }
+}
+
+#[test]
+fn bare_sql_column_requires_one_match_and_complete_source_metadata() {
+    let single = "CREATE PROCEDURE APP.FX IS V NUMBER; BEGIN SELECT ID INTO V FROM APP.T; END; /";
+    let joined = "CREATE PROCEDURE APP.FX IS V NUMBER; BEGIN SELECT ID INTO V FROM APP.T T JOIN APP.U U ON 1=1; END; /";
+    for (source, evidence, clean) in [
+        (single, app_columns(&[("T", &["ID"])]), true),
+        (
+            "CREATE PROCEDURE APP.FX IS V NUMBER; BEGIN SELECT ID INTO V FROM T; END; /",
+            app_columns(&[("T", &["ID"])]),
+            true,
+        ),
+        (
+            "CREATE PROCEDURE APP.FX IS V NUMBER; BEGIN SELECT ID INTO V FROM OTHER.T; END; /",
+            app_columns(&[("T", &["ID"])]),
+            false,
+        ),
+        (single, SqlColumnEvidence::default(), false),
+        (single, app_columns(&[("T", &["OTHER_ID"])]), false),
+        (joined, app_columns(&[("T", &["ID"])]), false),
+        (
+            joined,
+            app_columns(&[("T", &["ID"]), ("U", &["ID"])]),
+            false,
+        ),
+        (
+            joined,
+            app_columns(&[("T", &["ID"]), ("U", &["OTHER_ID"])]),
+            true,
+        ),
+    ] {
+        let run = analyze_with_columns(&[("fixture.sql", source)], evidence);
+        let actual = closure(&run, "APP.FX", 0);
+        assert_eq!(actual.clean, clean, "{source}: {actual:?}");
+        assert!(actual.effects.effects.contains(&RoutineEffect::ReadDb));
+        assert_eq!(
+            actual.effects.effects.contains(&RoutineEffect::Unknown),
+            !clean
+        );
+        if !clean {
+            assert!(
+                actual
+                    .unknown_reasons
+                    .contains("unresolved SQL value or zero-argument call: ID"),
+                "{actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bare_sql_function_or_column_uses_the_visible_query_block() {
+    let mut evidence = app_columns(&[("T", &["N"]), ("U", &["LOOKUP_VALUE"])]);
+    evidence
+        .relations
+        .get_mut("APP")
+        .unwrap()
+        .get_mut("T")
+        .unwrap()
+        .invisible
+        .insert("HIDDEN_N".into());
+    for (query, unbound) in [
+        ("SELECT LOOKUP_VALUE FROM T", Some("LOOKUP_VALUE")),
+        ("SELECT LOOKUP_VALUE FROM U", None),
+        ("SELECT HIDDEN_N FROM T", None),
+        ("SELECT HIDDEN_N FROM (SELECT * FROM T)", Some("HIDDEN_N")),
+        ("SELECT N FROM (SELECT * FROM T)", None),
+        ("SELECT (SELECT LOOKUP_VALUE FROM T) FROM U", None),
+        (
+            "SELECT N FROM T UNION ALL SELECT LOOKUP_VALUE FROM T",
+            Some("LOOKUP_VALUE"),
+        ),
+        (
+            "SELECT N FROM T WHERE EXISTS (SELECT 1 FROM U) AND LOOKUP_VALUE = 0",
+            Some("LOOKUP_VALUE"),
+        ),
+        (
+            "SELECT N FROM T JOIN APP.T B ON LOOKUP_VALUE = 0 JOIN U ON 1=1",
+            Some("LOOKUP_VALUE"),
+        ),
+        (
+            "WITH DUAL AS (SELECT 1 AS N FROM SYS.DUAL) SELECT DUMMY FROM DUAL",
+            Some("DUMMY"),
+        ),
+    ] {
+        let source = format!(
+            "CREATE FUNCTION APP.LOOKUP_VALUE RETURN NUMBER IS BEGIN RETURN 7; END; /\nCREATE FUNCTION APP.FX RETURN SYS_REFCURSOR IS C SYS_REFCURSOR; BEGIN OPEN C FOR {query}; RETURN C; END; /"
+        );
+        let run = analyze_with_columns(&[("fixture.sql", &source)], evidence.clone());
+        let actual = closure(&run, "APP.FX", 0);
+        assert_eq!(actual.clean, unbound.is_none(), "{query}: {actual:?}");
+        if let Some(name) = unbound {
+            assert!(
+                actual.unknown_reasons.contains(&format!(
+                    "unresolved SQL value or zero-argument call: {name}"
+                )),
+                "{query}: {actual:?}"
+            );
+        } else {
+            assert_eq!(
+                actual.effects,
+                RoutineEffectsV1::new([RoutineEffect::ReadDb]),
+                "{query}"
+            );
+        }
     }
 }
 
@@ -1126,7 +1268,16 @@ fn select_calling_nextval_routine_has_sequence_advance() {
 
 #[test]
 fn select_for_update_routine_has_row_lock() {
-    let run = procedure("SELECT n INTO v_n FROM omcp_t FOR UPDATE;");
+    let row_lock = |clause: &str| {
+        let source = format!(
+            "CREATE OR REPLACE PROCEDURE fx IS BEGIN SELECT n INTO v_n FROM omcp_t {clause}; END fx; /"
+        );
+        analyze_with_columns(
+            &[("fixture.sql", &source)],
+            app_columns(&[("OMCP_T", &["N"])]),
+        )
+    };
+    let run = row_lock("FOR UPDATE");
     assert_case(
         "select_for_update_routine_has_row_lock",
         &closure(&run, "FX", 0),
@@ -1139,7 +1290,7 @@ fn select_for_update_routine_has_row_lock() {
             .iter()
             .any(|edge| edge.kind == plsql_depgraph::EdgeKind::RowLock)
     );
-    let multiline = procedure("SELECT n INTO v_n FROM omcp_t FOR\nUPDATE;");
+    let multiline = row_lock("FOR\nUPDATE");
     assert_case(
         "select_for_update_multiline_has_row_lock",
         &closure(&multiline, "FX", 0),

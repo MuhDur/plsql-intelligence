@@ -6,7 +6,7 @@ use tracing::instrument;
 pub mod effects;
 pub use effects::{
     InvocationArgType, InvocationClosureV1, InvocationIndexV1, InvocationShapeV1,
-    OperatorStatementClass, RoutineEffect, RoutineEffectsV1,
+    OperatorStatementClass, RoutineEffect, RoutineEffectsV1, SqlColumnEvidence, SqlRelationColumns,
 };
 
 pub mod config {
@@ -75,6 +75,8 @@ pub mod model {
         pub analysis_profile: AnalysisProfile,
         pub parser_backend: ParserBackendChoice,
         pub catalog_source: CatalogSourceConfig,
+        /// Complete column evidence for exact dictionary table identities.
+        pub sql_columns: super::SqlColumnEvidence,
         pub cache: CacheConfig,
         pub redaction_policy: RedactionPolicy,
     }
@@ -814,6 +816,9 @@ pub fn analyze_project(req: AnalysisRequest) -> Result<AnalysisRun, EngineError>
     };
     let catalog_available = run.catalog.is_some();
     run.completeness.catalog_available = catalog_available;
+    run.invocation_index
+        .sql_columns
+        .clone_from(&req.sql_columns);
 
     // An empty/default request (no project root) is a valid,
     // reproducible no-op run rather than an error — keeps callers
@@ -853,9 +858,8 @@ pub fn analyze_project(req: AnalysisRequest) -> Result<AnalysisRun, EngineError>
     // when identity/effect coverage changes even if the serialized shape is
     // unchanged: old trigger entries lost owners and declaration effects.
     const CACHE_STRATEGY: &str = "semantic_fragment";
-    // v10: SQL calls also require query-block ownership before a bound
-    // PL/SQL prefix can be resolved as a schema routine.
-    const CACHE_LAYOUT: &str = "invocation_v10_sql_bound_call_targets";
+    // v11 binds bare SQL values against the supplied column evidence.
+    const CACHE_LAYOUT: &str = "invocation_v11_complete_sql_columns";
     let cache_ctx: Option<(plsql_store::Store, String, String)> = (|| {
         if !req.cache.enabled {
             return None;
@@ -879,6 +883,7 @@ pub fn analyze_project(req: AnalysisRequest) -> Result<AnalysisRun, EngineError>
             &req.analysis_profile,
             &req.redaction_policy,
             &run.catalog,
+            &req.sql_columns,
         ))
         .ok()?;
         let profile_hash = plsql_store::hash_hex(&profile_bytes);
@@ -1913,6 +1918,7 @@ mod tests {
             "invocation_v7_value_name_bindings",
             "invocation_v8_typed_value_name_bindings",
             "invocation_v9_bound_call_targets",
+            "invocation_v10_sql_bound_call_targets",
         ] {
             let profile_hash = plsql_store::hash_hex(
                 &serde_json::to_vec(&(

@@ -59,14 +59,17 @@ fn statement_value_shape_keeps_dml_sources_and_value_names_separate_from_targets
             2,
         ),
     ] {
-        let StatementValueShape::Dml { sources, values } =
+        let StatementValueShape::Dml(scopes) =
             statement_value_shape(sql).unwrap_or_else(|reason| panic!("{sql}: {reason:?}"))
         else {
             panic!("expected DML");
         };
-        assert_eq!(sources.len(), source_count, "{sql}");
+        let [scope] = scopes.as_slice() else {
+            panic!("expected one value scope for {sql}")
+        };
+        assert_eq!(scope.sources.len(), source_count, "{sql}");
         let mut names = Vec::new();
-        for value in &values {
+        for value in &scope.values {
             names_in(value, &mut names);
         }
         assert_eq!(names, expected, "{sql}");
@@ -79,6 +82,24 @@ fn statement_value_shape_keeps_dml_sources_and_value_names_separate_from_targets
     ] {
         assert!(statement_value_shape(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn merge_insert_expressions_see_only_the_using_relation() {
+    let sql = "MERGE INTO APP.T T USING APP.U U ON (T.N = U.N) WHEN NOT MATCHED THEN INSERT (N) VALUES (U.N) WHERE F = 1";
+    let StatementValueShape::Dml(scopes) = statement_value_shape(sql).unwrap() else {
+        panic!("expected DML")
+    };
+    let [insert, joins] = scopes.as_slice() else {
+        panic!("expected both MERGE scopes")
+    };
+    assert_eq!(joins.sources.len(), 2);
+    assert_eq!(insert.sources, joins.sources[1..]);
+    let mut names = Vec::new();
+    for expr in &insert.values {
+        names_in(expr, &mut names);
+    }
+    assert_eq!(names, [vec!["U", "N"], vec!["F"]]);
 }
 
 fn ident(text: &str) -> ShapeIdent {

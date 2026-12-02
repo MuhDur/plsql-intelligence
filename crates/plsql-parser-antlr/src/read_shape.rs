@@ -73,10 +73,14 @@ pub struct ReadQueryShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatementValueShape {
     Query(ShapeQuery),
-    Dml {
-        sources: Vec<ShapeTableRef>,
-        values: Vec<ShapeExpr>,
-    },
+    Dml(Vec<DmlValueScope>),
+}
+
+/// DML expressions which share the same readable relations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DmlValueScope {
+    pub sources: Vec<ShapeTableRef>,
+    pub values: Vec<ShapeExpr>,
 }
 
 /// A query: optional CTEs, one or more set branches and trailing clauses.
@@ -340,10 +344,25 @@ impl Walker {
         ) {
             return Err(ShapeRefusal::UnsupportedConstruct("DML value statement"));
         }
-        let mut sources = Vec::new();
-        let mut values = Vec::new();
-        self.dml_values(statement, &mut sources, &mut values)?;
-        Ok(StatementValueShape::Dml { sources, values })
+        let mut scope = DmlValueScope::default();
+        let mut scopes = Vec::new();
+        for child in children(statement) {
+            if rule_of(&child) == Some("merge_insert_clause") {
+                let [_, using] = scope.sources.as_slice() else {
+                    return Err(ShapeRefusal::UnsupportedConstruct("MERGE source"));
+                };
+                let mut insert = DmlValueScope {
+                    sources: vec![using.clone()],
+                    values: Vec::new(),
+                };
+                self.dml_values(&child, &mut insert.sources, &mut insert.values)?;
+                scopes.push(insert);
+            } else {
+                self.dml_values(&child, &mut scope.sources, &mut scope.values)?;
+            }
+        }
+        scopes.push(scope);
+        Ok(StatementValueShape::Dml(scopes))
     }
 
     fn value_table(&mut self, node: &Node<'_>) -> Result<ShapeTableRef, ShapeRefusal> {

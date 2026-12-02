@@ -16,6 +16,24 @@ use serde::{Deserialize, Serialize};
 pub const ROUTINE_EFFECTS_CONTRACT: &str = "RoutineEffectsV1";
 pub const INVOCATION_CLOSURE_CONTRACT: &str = "InvocationClosureV1";
 
+/// Complete, exact column-name sets indexed by dictionary owner and table.
+/// Callers must only include relations whose identity and metadata coverage
+/// they have independently proved. An omitted relation carries no evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlColumnEvidence {
+    /// Schema in which every unqualified static table name in this request
+    /// is resolved. Leave absent for mixed or unknown resolution contexts.
+    pub default_owner: Option<String>,
+    pub relations: BTreeMap<String, BTreeMap<String, SqlRelationColumns>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlRelationColumns {
+    pub visible: BTreeSet<String>,
+    /// Addressable by name, but excluded from wildcard projections.
+    pub invisible: BTreeSet<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum OperatorStatementClass {
     DefaultEditionFlip,
@@ -196,6 +214,7 @@ enum LocalValueShape {
 #[derive(Clone)]
 struct ValueScope<'a> {
     unit: &'a EffectUnit,
+    sql_columns: &'a SqlColumnEvidence,
     values: BTreeSet<String>,
     value_types: BTreeMap<String, LocalValueShape>,
     local_types: BTreeMap<String, LocalValueShape>,
@@ -210,7 +229,7 @@ impl std::ops::Deref for ValueScope<'_> {
 }
 
 impl<'a> ValueScope<'a> {
-    fn new(unit: &'a EffectUnit, index: &InvocationIndexV1) -> Self {
+    fn new(unit: &'a EffectUnit, index: &'a InvocationIndexV1) -> Self {
         let mut values = unit.visible_values.clone();
         values.extend(unit.params.iter().map(|p| p.name.clone()));
         if unit.package_part == Some(plsql_ir::PackagePart::Body)
@@ -220,6 +239,7 @@ impl<'a> ValueScope<'a> {
         }
         let mut scope = Self {
             unit,
+            sql_columns: &index.sql_columns,
             values,
             value_types: BTreeMap::new(),
             local_types: BTreeMap::new(),
@@ -326,6 +346,8 @@ fn known_value(
 pub struct InvocationIndexV1 {
     pub units: BTreeMap<String, EffectUnit>,
     pub packages: BTreeMap<String, PackageShape>,
+    #[serde(default)]
+    pub(crate) sql_columns: SqlColumnEvidence,
 }
 
 impl InvocationIndexV1 {
@@ -1274,6 +1296,7 @@ fn inspect_sql_calls(
         bindings: &unit.values,
         value_types: &unit.value_types,
         local_types: &unit.local_types,
+        catalog: unit.sql_columns,
         out,
         accepted: BTreeSet::new(),
         call_names: BTreeSet::new(),
@@ -1282,16 +1305,15 @@ fn inspect_sql_calls(
         Ok(StatementValueShape::Query(query)) => {
             values.query(&query, &SqlValueScope::default(), &BTreeMap::new(), 0);
         }
-        Ok(StatementValueShape::Dml {
-            sources,
-            values: expressions,
-        }) => {
-            let mut scope = SqlValueScope::default();
-            for source in &sources {
-                values.source(source, &mut scope, &BTreeMap::new(), 0);
-            }
-            for expr in &expressions {
-                values.expression(expr, &scope, &BTreeMap::new(), 0);
+        Ok(StatementValueShape::Dml(blocks)) => {
+            for block in blocks {
+                let mut scope = SqlValueScope::default();
+                for source in &block.sources {
+                    values.source(source, &mut scope, &BTreeMap::new(), 0);
+                }
+                for expr in &block.values {
+                    values.expression(expr, &scope, &BTreeMap::new(), 0);
+                }
             }
         }
         Err(reason) => values
@@ -1388,21 +1410,58 @@ fn inspect_sql_calls(
 #[derive(Clone, Default)]
 struct SqlColumns {
     names: BTreeSet<String>,
-    // P0 oraclemcp-ncm0g supplies catalog column binding. Until then, bare
-    // names in blocks with real-table columns remain potential columns.
+    invisible: BTreeSet<String>,
     unresolved: bool,
+}
+
+impl SqlColumns {
+    fn project_star(&mut self, source: &Self) {
+        for name in source.names.difference(&source.invisible) {
+            self.unresolved |= !self.names.insert(name.clone());
+        }
+        self.unresolved |= source.unresolved;
+    }
 }
 
 #[derive(Clone, Default)]
 struct SqlValueScope {
     qualifiers: BTreeMap<Vec<String>, SqlColumns>,
     columns: SqlColumns,
+    ambiguous: BTreeSet<String>,
+    correlated: BTreeSet<String>,
+}
+
+impl SqlValueScope {
+    fn proven_names(&self) -> BTreeSet<String> {
+        if self.columns.unresolved {
+            return BTreeSet::new();
+        }
+        self.columns
+            .names
+            .union(&self.correlated)
+            .filter(|name| !self.ambiguous.contains(*name))
+            .cloned()
+            .collect()
+    }
+
+    fn add_columns(&mut self, columns: &SqlColumns) {
+        for name in &columns.names {
+            if !self.columns.names.insert(name.clone()) {
+                self.ambiguous.insert(name.clone());
+            }
+        }
+        self.columns
+            .invisible
+            .extend(columns.invisible.iter().cloned());
+        self.columns.unresolved |= columns.unresolved;
+    }
 }
 
 struct SqlValueNames<'a, 'b> {
     bindings: &'a BTreeSet<String>,
     value_types: &'a BTreeMap<String, LocalValueShape>,
     local_types: &'a BTreeMap<String, LocalValueShape>,
+    catalog: &'a SqlColumnEvidence,
     out: &'b mut InvocationClosureV1,
     accepted: BTreeSet<String>,
     call_names: BTreeSet<String>,
@@ -1444,29 +1503,50 @@ impl SqlValueNames<'_, '_> {
                 sql_ident(&cte.name),
                 SqlColumns {
                     names: cte.columns.iter().map(sql_ident).collect(),
-                    unresolved: false,
+                    ..Default::default()
                 },
             );
-            let mut columns = self.query(&cte.query, outer, &ctes, depth + 1);
+            let mut columns = self.query(&cte.query, &SqlValueScope::default(), &ctes, depth + 1);
             if !cte.columns.is_empty() {
                 columns = SqlColumns {
                     names: cte.columns.iter().map(sql_ident).collect(),
-                    unresolved: false,
+                    ..Default::default()
                 };
             }
             ctes.insert(sql_ident(&cte.name), columns);
         }
-        let (mut scope, columns) = self.branch(&query.first, outer, &ctes, depth + 1);
+        let (scope, columns) = self.branch(&query.first, outer, &ctes, depth + 1);
         for (_, branch) in &query.rest {
             self.branch(branch, outer, &ctes, depth + 1);
         }
         // SELECT aliases are values only in trailing query clauses; they
         // never bind a sibling select-list expression or a WHERE predicate.
-        scope.columns.names.extend(columns.names.iter().cloned());
-        for expr in query.order_by.iter().chain(&query.row_limit) {
+        self.order_by(&query.order_by, &columns, &scope, &ctes, depth);
+        for expr in &query.row_limit {
             self.expression(expr, &scope, &ctes, depth + 1);
         }
         columns
+    }
+
+    fn order_by(
+        &mut self,
+        expressions: &[ShapeExpr],
+        output: &SqlColumns,
+        scope: &SqlValueScope,
+        ctes: &BTreeMap<String, SqlColumns>,
+        depth: usize,
+    ) {
+        for expr in expressions {
+            if let ShapeExpr::Name(parts) = expr
+                && let [name] = parts.as_slice()
+                && !output.unresolved
+                && output.names.contains(&sql_ident(name))
+            {
+                self.accepted.insert(sql_ident(name));
+            } else {
+                self.expression(expr, scope, ctes, depth + 1);
+            }
+        }
     }
 
     fn branch(
@@ -1485,51 +1565,51 @@ impl SqlValueNames<'_, '_> {
             }
             ShapeBranch::Select(select) => select,
         };
-        // Qualified correlation names remain visible. Bare names are decided
-        // against this block's sources, so a real table outside a DUAL-only
-        // subquery does not turn an unresolved inner F into a column.
-        let mut scope = SqlValueScope {
+        let inherited = SqlValueScope {
             qualifiers: outer.qualifiers.clone(),
-            columns: SqlColumns::default(),
+            correlated: outer.proven_names(),
+            ..SqlValueScope::default()
         };
+        let mut scope = inherited.clone();
         for item in &select.from {
-            self.source(&item.source, &mut scope, ctes, depth + 1);
+            // An ON expression belongs to this join, before subsequent joins
+            // and independently of other comma-separated FROM items.
+            let mut joined = inherited.clone();
+            self.source(&item.source, &mut joined, ctes, depth + 1);
             for join in &item.joins {
-                self.source(&join.table, &mut scope, ctes, depth + 1);
+                self.source(&join.table, &mut joined, ctes, depth + 1);
+                for expr in join.on.iter().chain(&join.partition_by) {
+                    self.expression(expr, &joined, ctes, depth + 1);
+                }
             }
+            scope.add_columns(&joined.columns);
+            scope.ambiguous.extend(joined.ambiguous);
+            scope.qualifiers.extend(joined.qualifiers);
         }
         let mut columns = SqlColumns::default();
         for item in &select.items {
             match item {
                 ShapeSelectItem::Wildcard => {
-                    columns.names.extend(scope.columns.names.iter().cloned());
-                    columns.unresolved |= scope.columns.unresolved;
+                    columns.project_star(&scope.columns);
+                    columns.unresolved |= !scope.ambiguous.is_empty();
                 }
                 ShapeSelectItem::QualifiedWildcard(name) => {
                     let qualifier: Vec<_> = name.iter().map(sql_ident).collect();
                     if let Some(source) = scope.qualifiers.get(&qualifier) {
-                        columns.names.extend(source.names.iter().cloned());
-                        columns.unresolved |= source.unresolved;
+                        columns.project_star(source);
                     } else {
                         self.out.unknown("unbound SQL wildcard qualifier");
                     }
                 }
                 ShapeSelectItem::Expr { expr, alias } => {
                     self.expression(expr, &scope, ctes, depth + 1);
-                    if let Some(alias) = alias {
-                        columns.names.insert(sql_ident(alias));
-                    } else if let ShapeExpr::Name(name) = expr {
-                        if let Some(last) = name.last() {
-                            columns.names.insert(sql_ident(last));
-                        }
+                    let name = alias.as_ref().or_else(|| match expr {
+                        ShapeExpr::Name(name) => name.last(),
+                        _ => None,
+                    });
+                    if let Some(name) = name {
+                        columns.unresolved |= !columns.names.insert(sql_ident(name));
                     }
-                }
-            }
-        }
-        for item in &select.from {
-            for join in &item.joins {
-                for expr in join.on.iter().chain(&join.partition_by) {
-                    self.expression(expr, &scope, ctes, depth + 1);
                 }
             }
         }
@@ -1550,8 +1630,8 @@ impl SqlValueNames<'_, '_> {
                 self.expression(expr, &scope, ctes, depth + 1);
             }
         }
-        scope.columns.names.extend(columns.names.iter().cloned());
-        for expr in select.order_by.iter().chain(&select.row_limit) {
+        self.order_by(&select.order_by, &columns, &scope, ctes, depth);
+        for expr in &select.row_limit {
             self.expression(expr, &scope, ctes, depth + 1);
         }
         (scope, columns)
@@ -1568,7 +1648,10 @@ impl SqlValueNames<'_, '_> {
             return;
         }
         let columns = match &source.source {
-            ShapeSource::Derived(query) => self.query(query, scope, ctes, depth + 1),
+            // A plain inline view cannot capture sibling FROM sources.
+            ShapeSource::Derived(query) => {
+                self.query(query, &SqlValueScope::default(), ctes, depth + 1)
+            }
             ShapeSource::Table {
                 name,
                 db_link,
@@ -1580,31 +1663,45 @@ impl SqlValueNames<'_, '_> {
                     }
                 }
                 let name: Vec<_> = name.iter().map(sql_ident).collect();
-                if db_link.is_none()
-                    && matches!(
-                        name.iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .as_slice(),
-                        ["DUAL"] | ["SYS", "DUAL"]
-                    )
-                {
+                if db_link.is_none() && name == ["SYS", "DUAL"] {
                     SqlColumns {
                         names: BTreeSet::from(["DUMMY".into()]),
-                        unresolved: false,
+                        ..Default::default()
                     }
                 } else if db_link.is_none() && name.len() == 1 && ctes.contains_key(&name[0]) {
                     ctes[&name[0]].clone()
+                } else if db_link.is_none()
+                    && partition.is_none()
+                    && source.flashback.is_empty()
+                    && let Some((owner, table)) = match name.as_slice() {
+                        [owner, table] => Some((owner, table)),
+                        [table] => self
+                            .catalog
+                            .default_owner
+                            .as_ref()
+                            .map(|owner| (owner, table)),
+                        _ => None,
+                    }
+                    && let Some(columns) = self
+                        .catalog
+                        .relations
+                        .get(owner)
+                        .and_then(|tables| tables.get(table))
+                {
+                    SqlColumns {
+                        names: columns.visible.union(&columns.invisible).cloned().collect(),
+                        invisible: columns.invisible.clone(),
+                        unresolved: columns.visible.is_empty() && columns.invisible.is_empty(),
+                    }
                 } else {
                     SqlColumns {
-                        names: BTreeSet::new(),
                         unresolved: true,
+                        ..Default::default()
                     }
                 }
             }
         };
-        scope.columns.names.extend(columns.names.iter().cloned());
-        scope.columns.unresolved |= columns.unresolved;
+        scope.add_columns(&columns);
         if let Some(alias) = &source.alias {
             scope.qualifiers.insert(vec![sql_ident(alias)], columns);
         } else if let ShapeSource::Table { name, .. } = &source.source {
@@ -1636,8 +1733,10 @@ impl SqlValueNames<'_, '_> {
                 let column = known_value(&parts, self.bindings, self.value_types)
                     || if parts.len() == 1 {
                         self.bindings.contains(&name)
-                            || scope.columns.names.contains(&name)
-                            || scope.columns.unresolved
+                            || (!scope.columns.unresolved
+                                && !scope.ambiguous.contains(&name)
+                                && (scope.columns.names.contains(&name)
+                                    || scope.correlated.contains(&name)))
                             || matches!(name.as_str(), "ROWNUM" | "LEVEL")
                     } else {
                         scope.qualifiers.contains_key(&parts[..parts.len() - 1])
@@ -1744,17 +1843,26 @@ fn inspect_literal_sql(
             out.effects.effects.insert(RoutineEffect::DynamicSql);
             out.unknown("literal DDL could not be parsed");
         }
-    } else if ["INSERT ", "UPDATE ", "DELETE ", "MERGE "]
+    } else if ["INSERT ", "UPDATE ", "DELETE ", "MERGE ", "SELECT "]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
     {
-        out.effects.effects.insert(RoutineEffect::Dml);
+        let effect = if upper.starts_with("SELECT ") {
+            RoutineEffect::ReadDb
+        } else {
+            RoutineEffect::Dml
+        };
+        out.effects.effects.insert(effect);
         inspect_sql_text(text, out);
-        inspect_sql_calls(text, unit, out, calls);
-    } else if upper.starts_with("SELECT ") {
-        out.effects.effects.insert(RoutineEffect::ReadDb);
-        inspect_sql_text(text, out);
-        inspect_sql_calls(text, unit, out, calls);
+        // SQL parsed at execution has no lexical PL/SQL variables. Its
+        // unqualified object names use the runtime schema.
+        let mut dynamic = unit.clone();
+        dynamic.values.clear();
+        dynamic.value_types.clear();
+        dynamic.local_types.clear();
+        let columns = SqlColumnEvidence::default();
+        dynamic.sql_columns = &columns;
+        inspect_sql_calls(text, &dynamic, out, calls);
     } else if ["COMMIT", "ROLLBACK", "SAVEPOINT", "SET TRANSACTION"]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
