@@ -24,6 +24,38 @@ fn fid() -> FileId {
 }
 
 #[test]
+fn supplemental_logging_pragma_is_a_declaration_and_requires_two_operands() {
+    use plsql_parser::{ParseOptions, parse_with_backend};
+    use plsql_parser_antlr::Antlr4RustBackend;
+
+    let parse = |arguments: &str| {
+        let text = format!(
+            "CREATE PACKAGE sample_pkg AS PRAGMA supplemental_log_data({arguments}); \
+             PROCEDURE read_only(supplemental_log_data NUMBER); END sample_pkg;"
+        );
+        parse_with_backend(
+            &text,
+            fid(),
+            &Antlr4RustBackend::new(),
+            &ParseOptions::default(),
+        )
+    };
+    let result = parse("DEFAULT, READ_ONLY");
+    assert!(result.is_clean() && !result.was_recovered());
+    let [AstDecl::PackageSpec { units, .. }] = result.ast.root.declarations.as_slice() else {
+        panic!("expected package specification");
+    };
+    assert_eq!(units.unattributed.len(), 1);
+    assert_eq!(units.unattributed[0].reason, "package_pragma");
+    assert!(units.initializers.is_empty());
+    assert_eq!(units.members.len(), 1);
+    for malformed in ["DEFAULT", "DEFAULT, READ_ONLY()", "DEFAULT, READ_ONLY, 1"] {
+        let result = parse(malformed);
+        assert!(!result.is_clean() || result.was_recovered(), "{malformed}");
+    }
+}
+
+#[test]
 fn static_sql_projection_covers_cursors_nested_bodies_and_handlers() {
     use plsql_parser::ast::StaticSqlProjection;
     let source = r#"CREATE OR REPLACE PACKAGE BODY CP_PARSE AS

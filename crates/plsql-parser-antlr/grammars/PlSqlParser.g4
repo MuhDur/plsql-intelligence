@@ -5731,6 +5731,7 @@ pragma_declaration
         | EXCEPTION_INIT '(' exception_name ',' numeric_negative ')'
         | INLINE '(' id1 = identifier ',' expression ')'
         | RESTRICT_REFERENCES '(' (identifier | DEFAULT) (',' identifier)+ ')'
+        | SUPPLEMENTAL_LOG_DATA '(' DEFAULT ',' READ_ONLY ')'
         | DEPRECATE '(' identifier ( ',' CHAR_STRING)? ')'
         | UDF
     ) ';'
@@ -7738,6 +7739,8 @@ outer_join_sign
 
 regular_id
     : non_reserved_keywords_pre12c
+    | SUPPLEMENTAL_LOG_DATA
+    | READ_ONLY
     | non_reserved_keywords_in_12c
     | non_reserved_keywords_in_18c
     | REGULAR_ID
