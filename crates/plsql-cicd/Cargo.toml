@@ -1,10 +1,12 @@
 [package]
 name = "plsql-cicd"
-version = "0.7.0"
+version = "0.8.0"
 description = "CI/CD recompilation cascade types and operations for plsql-intelligence"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/plsql-cicd"
+readme.workspace = true
 homepage.workspace = true
 
 [features]
@@ -13,12 +15,12 @@ default = []
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 getrandom = "0.3"
-plsql-catalog = { path = "../plsql-catalog", version = "0.7.0" }
-plsql-core = { path = "../plsql-core", version = "0.7.0" }
-plsql-doc = { path = "../plsql-doc", version = "0.7.0" }
-plsql-lineage = { path = "../plsql-lineage", version = "0.7.0" }
-plsql-output = { path = "../plsql-output", version = "0.7.0" }
-plsql-sast = { path = "../plsql-sast", version = "0.7.0" }
+plsql-catalog = { path = "../plsql-catalog", version = "0.8.0" }
+plsql-core = { path = "../plsql-core", version = "0.8.0" }
+plsql-doc = { path = "../plsql-doc", version = "0.8.0" }
+plsql-lineage = { path = "../plsql-lineage", version = "0.8.0" }
+plsql-output = { path = "../plsql-output", version = "0.8.0" }
+plsql-sast = { path = "../plsql-sast", version = "0.8.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -26,7 +28,7 @@ toml = "1.1"
 tracing.workspace = true
 
 [dev-dependencies]
-plsql-depgraph = { path = "../plsql-depgraph", version = "0.7.0" }
+plsql-depgraph = { path = "../plsql-depgraph", version = "0.8.0" }
 
 [[bin]]
 name = "plsql"

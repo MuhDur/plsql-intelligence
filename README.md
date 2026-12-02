@@ -90,7 +90,7 @@ the library crates and the `plsql` / `plsql-depgraph` / `usr-loop` CLIs.
 
 ## Status
 
-The current line is the offline-pivot track for `0.7.0`. The workspace
+The current release candidate for the offline engine is `0.8.0`. The workspace
 builds on the stable channel and no longer contains the `plsql-mcp` crate.
 The project is still pre-1.0, so public APIs can move before the 1.0 line.
 `plan.md` remains the authoritative specification, and

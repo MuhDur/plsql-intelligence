@@ -1,10 +1,12 @@
 [package]
 name = "plsql-store"
-version = "0.7.0"
+version = "0.8.0"
 description = "SQLite-backed content-addressed cache for plsql-intelligence"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/plsql-store"
+readme.workspace = true
 homepage.workspace = true
 
 [dependencies]

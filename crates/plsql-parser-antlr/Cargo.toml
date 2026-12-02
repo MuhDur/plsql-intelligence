@@ -1,10 +1,12 @@
 [package]
 name = "plsql-parser-antlr"
-version = "0.7.0"
+version = "0.8.0"
 description = "ANTLR4-based PL/SQL parser backend (grammar + codegen)"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/plsql-parser-antlr"
+readme.workspace = true
 homepage.workspace = true
 
 # The .g4 grammar files are included as provenance for the committed generated
@@ -26,8 +28,8 @@ default = []
 antlr-codegen = ["antlr4rust"]
 
 [dependencies]
-plsql-core = { path = "../plsql-core", version = "0.7.0" }
-plsql-parser = { path = "../plsql-parser", version = "0.7.0" }
+plsql-core = { path = "../plsql-core", version = "0.8.0" }
+plsql-parser = { path = "../plsql-parser", version = "0.8.0" }
 # antlr4rust runtime — only used when antlr-codegen feature is enabled.
 antlr4rust = { version = "0.5.2", optional = true }
 

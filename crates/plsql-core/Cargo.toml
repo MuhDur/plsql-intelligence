@@ -1,10 +1,12 @@
 [package]
 name = "plsql-core"
-version = "0.7.0"
+version = "0.8.0"
 description = "Shared core types for the plsql-intelligence workspace"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/plsql-core"
+readme.workspace = true
 homepage.workspace = true
 
 [dependencies]
