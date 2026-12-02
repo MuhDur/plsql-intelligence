@@ -32,7 +32,7 @@
             "driver": {
               "name": "plsql-sast",
               "rules": [],
-              "semanticVersion": "0.7.0"
+              "semanticVersion": "0.8.0"
             }
           }
         }

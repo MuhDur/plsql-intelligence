@@ -10,6 +10,9 @@ version = 2
 # unmaintained crates so a transitive yank doesn't wedge CI unrelated to a fix.
 yanked = "warn"
 ignore = [
+    # chrono is a direct dependency of plsql-catalog. This unmaintained notice
+    # reports no vulnerability. Revisit when a maintained replacement lands.
+    "RUSTSEC-2026-0543",
     # Transitive, unmaintained-only (NOT vulnerabilities), no safe upgrade —
     # accepted until upstream drops them. Real vulnerability advisories still
     # fail the build.
